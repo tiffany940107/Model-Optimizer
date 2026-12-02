@@ -1,0 +1,8 @@
+accelerate
+diffusers>=0.40.0
+pyyaml
+safetensors
+torchvision
+transformers
+# attention-grill is installed separately from its repository (pip install --no-deps -e <checkout>).
+# Optional block-sparse executors: nvidia-cudnn-frontend[cutedsl] (cudnn), flash-attn-4 (fa4).

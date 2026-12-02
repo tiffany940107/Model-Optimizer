@@ -1,0 +1,56 @@
+# QAD of the MiniMax-H3 PAI FL2VA Acc-8Step model, student attention on attention-grill's
+# Sol sparse + Q/K NVFP4 + P/V FP8 backend. Values follow the reference H3 PAI QAD run with
+# first + last frame KV forced exact (recipe A3 in README.md); replace every /path/to.
+
+model_path: /path/to/MiniMax-H3   # Diffusers repo; the transformer is read from `transformer/`
+pdd_checkpoint: /path/to/MiniMax-H3-Acc-LoRAs/MiniMax-H3-FL2VA-Acc-8Step.safetensors
+recipe: /path/to/attention-grill/src/attention_grill/recipes/nvfp4-q4over6-static-smooth-qk-fp8-pv-sol-attention-q64-kv64-tau1p5-order0-quantized-ste-tail-compressed-bps8.yaml
+calibration: /path/to/calibration/h3_static_smooth_qk_736x1312   # manifest.json + anchors.safetensors
+data:
+  - {path: /path/to/h3_latents_736x1312_124f, weight: 1.0}   # 5 s clips
+  - {path: /path/to/h3_latents_736x1312_294f, weight: 1.0}   # 12 s clips
+output_dir: /path/to/output/pai8_first_last_kv
+
+# Student attention backend and dense / sparse schedule (sparse_attention.AttentionConfig).
+#   backend: grill (recipe + calibration above) | vsa | bsa | ssa | dense
+#   vsa:  density (top-k key blocks), coarse (add block-mean attention ungated; off: H3 has no VSA gates)
+#   bsa:  kv_mass (coarse attention mass kept), max_density, query_keep (< 1: query pruning, flex only)
+#   ssa:  density, ssa_sparse_probability, ssa_sparsity_weight, ssa_commit_weight
+#   block-sparse backends: executor flex | fa4 | cudnn | sdpa, block_size, kv_block_size, tile [frames, rows, cols]
+#   dense_evaluations: sampler evaluations (0-based of 8) the student runs dense, in training and inference
+#   dense_until_step: training steps before it run dense; train_dense_evaluations: also train on dense ones
+#   dense_backend: Diffusers backend of dense forwards (null = the model's own, e.g. _native_cudnn)
+attention:
+  backend: grill
+  dense_evaluations: []
+  dense_until_step: 0
+
+# Forced-exact Sol blocks. Text and audio query rows are always exact.
+#   A1 Q-dense: kv_frames: []   A2 first frame: [0]   A3 first + last frame: [0, -1]
+#   A4: additionally q_frames: [0, -1]
+kv_frames: [0, -1]
+q_frames: []
+
+video_shift: 12.0
+audio_shift: 3.0
+video_weight: 1.0
+audio_weight: 1.0
+layer_indices: [0, 24, 49]
+layer_weight: 3.0   # multiplies the mean block cosine distance
+
+max_steps: 1000
+learning_rate: 1.0e-5
+weight_decay: 0.0
+adam_eps: 1.0e-8
+grad_clip: 1.0
+divergence_patience: 5
+seed: 20260907
+
+validation_fraction: 0.01
+validation_max: 64
+validate_every: 100
+log_every: 10
+routing_stats_every: 10
+checkpoint_every_minutes: 90
+time_limit_minutes: 285   # 5 h jobs: checkpoint and stop 15 min before the limit
+activation_checkpointing: true
