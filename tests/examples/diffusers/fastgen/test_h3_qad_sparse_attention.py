@@ -305,3 +305,137 @@ def test_attention_metadata_rebuilds_the_trained_backend(tmp_path):
         _tiny_h3(), tmp_path / "adapter" / "attention" / "attention.json", dense_evaluations=[]
     )
     assert rebuilt_dense.config.dense_evaluations == []
+
+
+def test_bsa_nvfp4_config_validation():
+    for block_size in (64, 128):
+        cfg = AttentionConfig.from_dict(
+            {**SCOPE, "backend": "vsa", "executor": "bsa_nvfp4", "block_size": block_size}
+        )
+        assert cfg.executor == "bsa_nvfp4" and cfg.block_size == block_size
+
+    with pytest.raises(ValueError, match="block_size 64"):
+        AttentionConfig.from_dict(
+            {**SCOPE, "backend": "vsa", "executor": "bsa_nvfp4", "block_size": 32}
+        )
+    with pytest.raises(ValueError, match="one block size"):
+        AttentionConfig.from_dict(
+            {
+                **SCOPE,
+                "backend": "vsa",
+                "executor": "bsa_nvfp4",
+                "block_size": 128,
+                "kv_block_size": 64,
+            }
+        )
+    with pytest.raises(ValueError, match="query_keep"):
+        AttentionConfig.from_dict(
+            {
+                **SCOPE,
+                "backend": "bsa",
+                "executor": "bsa_nvfp4",
+                "block_size": 128,
+                "query_keep": 0.5,
+            }
+        )
+
+
+def test_bsa_nvfp4_ste_forward_and_backward_on_cpu(monkeypatch):
+    """Stubbed NVFP4 forward + BF16 block-sparse STE backward recomputation, including checkpointing."""
+    import h3_qad.sparse_attention as sa
+
+    captured_calls = []
+
+    def fake_nvfp4_fwd(q_bhsd, k_bhsd, v_bhsd, index, count, block_sizes, block, scale):
+        captured_calls.append((tuple(q_bhsd.shape), block_sizes.tolist(), block))
+        # Simulate quantized forward output by adding a small deterministic perturbation to SDPA.
+        out = sa._run_sdpa(
+            q_bhsd.transpose(1, 2),
+            k_bhsd.transpose(1, 2),
+            v_bhsd.transpose(1, 2),
+            selection_ref,
+            block,
+            block,
+            scale,
+        )
+        return (out + 0.05).transpose(1, 2).contiguous()
+
+    monkeypatch.setattr(sa, "_bsa_nvfp4_forward_bhsd", fake_nvfp4_fwd)
+
+    torch.manual_seed(7)
+    tokens, block = 75, 64  # partial last block: 64 + 11
+    q = torch.randn(1, tokens, 2, 128, requires_grad=True)
+    k = torch.randn(1, tokens, 2, 128, requires_grad=True)
+    v = torch.randn(1, tokens, 2, 128, requires_grad=True)
+    selection_ref = torch.tensor([[[[True, True], [False, True]], [[True, False], [True, True]]]])
+    grad = torch.randn(1, tokens, 2, 128)
+    scale = 128**-0.5
+
+    ref_q, ref_k, ref_v = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    ref_out = block_sparse_attention(
+        ref_q, ref_k, ref_v, selection_ref, block, block, scale, "sdpa"
+    )
+    ref_out.backward(grad)
+
+    out = block_sparse_attention(q, k, v, selection_ref, block, block, scale, "bsa_nvfp4")
+    # Forward comes from the NVFP4 path (includes +0.05 perturbation); tail block_sizes is [64, 11].
+    assert captured_calls == [((1, 2, tokens, 128), [64, 11], 64)]
+    torch.testing.assert_close(out.detach(), ref_out.detach() + 0.05, rtol=1e-4, atol=1e-5)
+
+    # Backward uses exact BF16/FP32 block-sparse recomputation (STE), matching ref gradients exactly.
+    out.backward(grad)
+    for got_g, want_g in zip((q.grad, k.grad, v.grad), (ref_q.grad, ref_k.grad, ref_v.grad)):
+        torch.testing.assert_close(got_g, want_g, rtol=1e-4, atol=1e-5)
+
+    # Subset requires_grad (only Q) works cleanly.
+    q_only = q.detach().clone().requires_grad_(True)
+    out_q = block_sparse_attention(
+        q_only, k.detach(), v.detach(), selection_ref, block, block, scale, "bsa_nvfp4"
+    )
+    out_q.backward(grad)
+    torch.testing.assert_close(q_only.grad, ref_q.grad, rtol=1e-4, atol=1e-5)
+
+    # Double backward is explicitly rejected.
+    q_db = q.detach().clone().requires_grad_(True)
+    out_db = block_sparse_attention(
+        q_db, k.detach(), v.detach(), selection_ref, block, block, scale, "bsa_nvfp4"
+    )
+    with pytest.raises(NotImplementedError, match="double backward"):
+        torch.autograd.grad(out_db, q_db, grad, create_graph=True)
+
+    # End-to-end inside AttentionController + non-reentrant checkpointing on tiny H3.
+    def fake_nvfp4_fwd_generic(q_bhsd, k_bhsd, v_bhsd, index, count, block_sizes, blk, sc):
+        # Compute exact sparse output from index/count/block_sizes to verify controller integration.
+        batch, heads = q_bhsd.shape[:2]
+        n_q, n_kv = index.shape[2], block_sizes.numel()
+        sel = torch.zeros((batch, heads, n_q, n_kv), dtype=torch.bool)
+        for b in range(batch):
+            for h in range(heads):
+                for qb in range(n_q):
+                    sel[b, h, qb, index[b, h, qb, : int(count[b, h, qb])]] = True
+        return (
+            sa._run_sdpa(
+                q_bhsd.transpose(1, 2),
+                k_bhsd.transpose(1, 2),
+                v_bhsd.transpose(1, 2),
+                sel,
+                blk,
+                blk,
+                sc,
+            )
+            .transpose(1, 2)
+            .contiguous()
+        )
+
+    monkeypatch.setattr(sa, "_bsa_nvfp4_forward_bhsd", fake_nvfp4_fwd_generic)
+    model = _tiny_h3()
+    controller = _controller(model, backend="vsa", density=0.5, executor="bsa_nvfp4", block_size=64)
+    checkpoint_transformer_blocks(model, controller.checkpoint_context_fn)
+    for param in model.parameters():
+        param.requires_grad_(False)
+    model.proj_in.weight.requires_grad_(True)
+    video, _ = _run(model, controller, _inputs(), training=True)
+    video.float().square().mean().backward()
+    assert model.proj_in.weight.grad is not None and bool(
+        torch.isfinite(model.proj_in.weight.grad).all()
+    )

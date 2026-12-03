@@ -40,10 +40,12 @@ forced frames of :class:`~.forced_dense.ForcedDenseRouting`) in front; forced qu
 forced key blocks are attended by every query, the same policy the grill backend applies. The fine attention
 runs on one of the executors (``attention.executor``), all with a backward:
 
-* ``flex``  - ``torch.nn.attention.flex_attention`` with a ``BlockMask`` (any GPU; eager on CPU for tests)
-* ``fa4``   - FlashAttention-4 CuTe block sparse (``flash_attn.cute``; sm100 / sm103)
-* ``cudnn`` - cuDNN frontend block-sparse attention (``cudnn.BSA``; sm90 blk64, sm100 / sm103 blk64 / blk128)
-* ``sdpa``  - dense SDPA with the expanded token mask (reference, short sequences only)
+* ``flex``      - ``torch.nn.attention.flex_attention`` with a ``BlockMask`` (any GPU; eager on CPU for tests)
+* ``fa4``       - FlashAttention-4 CuTe block sparse (``flash_attn.cute``; sm100 / sm103)
+* ``cudnn``     - cuDNN frontend block-sparse attention (``cudnn.BSA``; sm90 blk64, sm100 / sm103 blk64 / blk128)
+* ``bsa_nvfp4`` - NVFP4 Q/K + Sage FP8 P/V BSA forward (sm100 / sm103 blk128 via cuDNN FE or ``block_sparse_attention``;
+  sm120 blk64 via ``block_sparse_attention``) with BF16 block-sparse STE backward recomputation
+* ``sdpa``      - dense SDPA with the expanded token mask (reference, short sequences only)
 """
 
 from __future__ import annotations
@@ -78,7 +80,7 @@ BACKENDS = ("dense", "grill", "vsa", "bsa", "ssa")
 # Debug switch: raise at the first sparse layer whose output is not finite.
 _CHECK_FINITE = os.environ.get("H3QAD_CHECK_FINITE", "0") == "1"
 BLOCK_SPARSE_BACKENDS = ("vsa", "bsa", "ssa")
-EXECUTORS = ("flex", "fa4", "cudnn", "sdpa")
+EXECUTORS = ("flex", "fa4", "cudnn", "bsa_nvfp4", "sdpa")
 
 
 # =================================================================================================== config
@@ -155,6 +157,13 @@ class AttentionConfig:
                 )
             if self.executor == "cudnn" and self.kv_block != self.block_size:
                 raise ValueError("cuDNN block-sparse attention uses one block size for Q and KV.")
+            if self.executor == "bsa_nvfp4":
+                if self.kv_block != self.block_size:
+                    raise ValueError("bsa_nvfp4 uses one block size for Q and KV.")
+                if self.block_size not in (64, 128):
+                    raise ValueError(
+                        "bsa_nvfp4 supports block_size 64 (SM120) or 128 (SM100/SM103)."
+                    )
         if any(index < 0 for index in self.dense_evaluations):
             raise ValueError("attention.dense_evaluations are 0-based sampler evaluation indices.")
 
@@ -421,7 +430,194 @@ def _run_cudnn(q, k, v, selection, block_q, block_kv, scale):
     return out[:, :tokens]
 
 
-_EXECUTORS = {"sdpa": _run_sdpa, "flex": _run_flex, "fa4": _run_fa4, "cudnn": _run_cudnn}
+def _cudnn_has_nvfp4_bsa() -> bool:
+    try:
+        import cudnn
+    except ImportError:
+        return False
+    return hasattr(cudnn, "block_sparse_attention_nvfp4_forward")
+
+
+def _cudnn_has_bf16_bsa() -> bool:
+    try:
+        import cudnn
+    except ImportError:
+        return False
+    return hasattr(cudnn, "BSA")
+
+
+def _default_nvfp4_bwd_executor(q: torch.Tensor, k: torch.Tensor, block: int) -> str:
+    if not q.is_cuda:
+        return "sdpa"
+    arch = torch.cuda.get_device_capability(q.device)
+    if (
+        arch in ((10, 0), (10, 3))
+        and block in (64, 128)
+        and q.shape[1] == k.shape[1]
+        and _cudnn_has_bf16_bsa()
+    ):
+        return "cudnn"
+    return "flex"
+
+
+def _bsa_nvfp4_forward_bhsd(
+    q_bhsd: torch.Tensor,
+    k_bhsd: torch.Tensor,
+    v_bhsd: torch.Tensor,
+    index: torch.Tensor,
+    count: torch.Tensor,
+    block_sizes: torch.Tensor,
+    block: int,
+    scale: float,
+) -> torch.Tensor:
+    """Run hardware NVFP4 Q/K + Sage FP8 P/V BSA forward on contiguous BF16 BHSD inputs."""
+    if not q_bhsd.is_cuda:
+        raise NotImplementedError("bsa_nvfp4 requires a CUDA Blackwell GPU (SM100/SM103 or SM120).")
+    if (
+        q_bhsd.dtype != torch.bfloat16
+        or k_bhsd.dtype != torch.bfloat16
+        or v_bhsd.dtype != torch.bfloat16
+    ):
+        raise TypeError("bsa_nvfp4 requires BF16 Q, K, and V inputs.")
+    if q_bhsd.shape[-1] != 128 or k_bhsd.shape[-1] != 128 or v_bhsd.shape[-1] != 128:
+        raise ValueError("bsa_nvfp4 requires head_dim == 128.")
+    cc = torch.cuda.get_device_capability(q_bhsd.device)
+    arch = cc[0] * 10 + cc[1]
+    topk = int(index.shape[-1])
+
+    if arch in (100, 103):
+        if block != 128:
+            raise NotImplementedError(
+                f"bsa_nvfp4 on SM{arch} requires block_size=128, got {block}."
+            )
+        if _cudnn_has_nvfp4_bsa():
+            import cudnn
+
+            return cudnn.block_sparse_attention_nvfp4_forward(
+                q_bhsd,
+                k_bhsd,
+                v_bhsd,
+                index,
+                block_sparse_num=topk,
+                block_sizes=block_sizes,
+                q2k_block_nums=count,
+                softmax_scale=scale,
+                sparse_block_size=128,
+            )["o_tensor"]
+        from block_sparse_attention.bsa_nvfp4_blk128 import bsa_nvfp4_blk128_fwd
+        from block_sparse_attention.bsa_nvfp4_quant import quantize_nvfp4_qk_sage_v_bhsd
+
+        q_fp4, q_sf, k_fp4, k_sf, v_fp8, v_scale = quantize_nvfp4_qk_sage_v_bhsd(
+            q_bhsd, k_bhsd, v_bhsd, sf_layout="sm100"
+        )
+        return bsa_nvfp4_blk128_fwd(
+            q_fp4,
+            k_fp4,
+            v_fp8,
+            q_sf,
+            k_sf,
+            v_scale,
+            index,
+            topk,
+            scale,
+            block_sizes=block_sizes,
+            q2k_block_nums=count,
+        )
+
+    if cc[0] == 12:
+        if block != 64:
+            raise NotImplementedError(f"bsa_nvfp4 on SM{arch} requires block_size=64, got {block}.")
+        from block_sparse_attention.bsa_attn_interface import _bsa_attn_fwd_sm120_nvfp4_blk64
+        from block_sparse_attention.bsa_nvfp4_quant import quantize_nvfp4_qk_sage_v_bhsd
+
+        q_fp4, q_sf, k_fp4, k_sf, v_fp8, v_scale = quantize_nvfp4_qk_sage_v_bhsd(
+            q_bhsd, k_bhsd, v_bhsd, sf_layout="rows"
+        )
+        out_bhsd, _ = _bsa_attn_fwd_sm120_nvfp4_blk64(
+            q_fp4,
+            k_fp4,
+            v_fp8,
+            q_sf,
+            k_sf,
+            v_scale,
+            index,
+            topk,
+            scale,
+            block_sizes=block_sizes,
+            q2k_block_nums=count,
+        )
+        return out_bhsd
+
+    raise NotImplementedError(
+        f"bsa_nvfp4 requires SM100/SM103 (blk128) or SM120 (blk64), got SM{arch}."
+    )
+
+
+class _BsaNvfp4BlockSparse(torch.autograd.Function):
+    """NVFP4 Q/K + FP8 P/V BSA forward with BF16 block-sparse STE backward recomputation."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, selection, block, scale, bwd_executor):
+        count, index = mask_to_lists(selection)
+        index = index[..., : max(1, int(count.max()))].contiguous()
+        tokens_k = k.shape[1]
+        num_kv_blocks = math.ceil(tokens_k / block)
+        sizes = torch.full((num_kv_blocks,), block, dtype=torch.int32, device=q.device)
+        sizes[-1] = tokens_k - block * (num_kv_blocks - 1)
+        q_bhsd = q.transpose(1, 2).contiguous()
+        k_bhsd = k.transpose(1, 2).contiguous()
+        v_bhsd = v.transpose(1, 2).contiguous()
+        out_bhsd = _bsa_nvfp4_forward_bhsd(
+            q_bhsd, k_bhsd, v_bhsd, index, count, sizes, block, scale
+        )
+        ctx.save_for_backward(q, k, v, selection)
+        ctx.block = block
+        ctx.scale = scale
+        ctx.bwd_executor = bwd_executor
+        return out_bhsd.transpose(1, 2).contiguous()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if torch.is_grad_enabled():
+            raise NotImplementedError("bsa_nvfp4 STE backward does not support double backward.")
+        q, k, v, selection = ctx.saved_tensors
+        need_q, need_k, need_v = ctx.needs_input_grad[:3]
+        if not (need_q or need_k or need_v):
+            return None, None, None, None, None, None, None
+        with torch.enable_grad():
+            q_req = q.detach().requires_grad_(need_q)
+            k_req = k.detach().requires_grad_(need_k)
+            v_req = v.detach().requires_grad_(need_v)
+            recomputed = block_sparse_attention(
+                q_req, k_req, v_req, selection, ctx.block, ctx.block, ctx.scale, ctx.bwd_executor
+            )
+            inputs = [t for t, need in zip((q_req, k_req, v_req), (need_q, need_k, need_v)) if need]
+            grads = torch.autograd.grad(
+                recomputed, inputs, grad_out.to(recomputed.dtype).contiguous()
+            )
+        grad_iter = iter(grads)
+        dq = next(grad_iter) if need_q else None
+        dk = next(grad_iter) if need_k else None
+        dv = next(grad_iter) if need_v else None
+        return dq, dk, dv, None, None, None, None
+
+
+def _run_bsa_nvfp4(q, k, v, selection, block_q, block_kv, scale):
+    if block_q != block_kv:
+        raise NotImplementedError("bsa_nvfp4 uses one block size for Q and KV.")
+    if block_q not in (64, 128):
+        raise ValueError(f"bsa_nvfp4 supports block_size 64 or 128, got {block_q}.")
+    bwd_executor = _default_nvfp4_bwd_executor(q, k, block_q)
+    return _BsaNvfp4BlockSparse.apply(q, k, v, selection, block_q, scale, bwd_executor)
+
+
+_EXECUTORS = {
+    "sdpa": _run_sdpa,
+    "flex": _run_flex,
+    "fa4": _run_fa4,
+    "cudnn": _run_cudnn,
+    "bsa_nvfp4": _run_bsa_nvfp4,
+}
 
 
 def block_sparse_attention(q, k, v, selection, block_q, block_kv, scale, executor="flex"):

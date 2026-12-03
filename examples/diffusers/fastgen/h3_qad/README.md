@@ -29,7 +29,7 @@ identical packed sequence through a `modelopt.torch.distill` controller and mini
 | `pdd_lora.py` | Trainable PAI PDD adapter: same module and tensor names as PAI's `minimax_h3_pdd.py`, so PAI checkpoints load here and exported students load back into PAI's `apply_pdd_lora` |
 | `forced_dense.py` | Forced-exact query / KV positions; checkpoint recompute re-enters them; the inference hook reads the layout from each transformer call |
 | `distill.py` | ModelOpt KD controller: output relative MSE + block cosine distance |
-| `sparse_attention.py` | Student attention backends (grill, VSA, BSA, SSA), block-sparse executors (flex, FA4, cuDNN, SDPA) and the dense / sparse schedule |
+| `sparse_attention.py` | Student attention backends (grill, VSA, BSA, SSA), block-sparse executors (flex, FA4, cuDNN, BSA NVFP4, SDPA) and the dense / sparse schedule |
 | `grill.py` | `attention_grill.replace` with the 44 / 8 check, and the metadata inference rebuilds it from |
 | `data.py` | Pre-encoded example format and stateless `(seed, step, rank)` sampling |
 | `pipeline.py` | Script plumbing: the Diffusers modular pipeline (optionally without the VAE decode), PDD arming, prompts |
@@ -44,7 +44,9 @@ identical packed sequence through a `modelopt.torch.distill` controller and mini
   is needed by the H3 text encoder's Qwen3-VL processor), ModelOpt, and attention-grill
   (`pip install --no-deps -e <attention-grill checkout>`; its CuTe engine also needs
   `nvidia-cutlass-dsl` and `cuda-bindings`).
-- Optional, for the block-sparse executors: `nvidia-cudnn-frontend[cutedsl]` (`cudnn`) and
+- Optional, for the block-sparse executors: `nvidia-cudnn-frontend[cutedsl]` (`cudnn`, and
+  `bsa_nvfp4` on sm100 / sm103 when `block_sparse_attention_nvfp4_forward` is available),
+  `block_sparse_attention` (fallback for `bsa_nvfp4` sm100 / sm103 blk128 and sm120 blk64), and
   FlashAttention-4 (`flash-attn-4`, `fa4`).
 
 ## Workflow
@@ -127,6 +129,7 @@ with grill. Their block-sparse attention runs on `executor` (all with a backward
 | `flex` (default) | `torch.nn.attention.flex_attention` + `BlockMask` | any GPU; the only one with BSA query pruning |
 | `fa4` | FlashAttention-4 CuTe block sparse (`flash_attn.cute`) | sm100 / sm103; blocks (256, 128) |
 | `cudnn` | cuDNN frontend `cudnn.BSA` forward + backward (`pip install nvidia-cudnn-frontend[cutedsl]`) | sm90 blk64, sm100 / sm103 blk64 or 128; backward on zero-padded whole blocks (cuDNN FE 1.28's partial-tail backward is wrong) |
+| `bsa_nvfp4` | NVFP4 Q/K + Sage FP8 P/V BSA forward (sm100 / sm103 blk128 via `cudnn.block_sparse_attention_nvfp4_forward` or `block_sparse_attention`; sm120 blk64 via `block_sparse_attention`) + BF16 block-sparse STE backward recomputation (`cudnn` on sm100 / sm103, `flex` on sm120) | Blackwell QAD with quantized block-sparse forward; `block_size` 128 (sm100 / sm103) or 64 (sm120) |
 | `sdpa` | dense SDPA with the expanded token mask | reference for short sequences |
 
 Schedule: `dense_evaluations` lists PDD sampler evaluations (0-based, 8 per video) on which the
@@ -159,21 +162,27 @@ architecture the adapter matches PAI's 8-step checkpoint tensor for tensor (728 
 default ignore list leaves 44 of 52 attention layers to replace. The Diffusers H3 workflow without
 its decode blocks loads no VAE for t2va and exposes the final latents, text rows and tags.
 
-Attention backends (`tests/examples/diffusers/fastgen/test_h3_qad_sparse_attention.py`, 13 tests,
-25 in total with the above): the tiled token order is a permutation with every forced row in the
+Attention backends (`tests/examples/diffusers/fastgen/test_h3_qad_sparse_attention.py`, 15 tests,
+27 in total with the above): the tiled token order is a permutation with every forced row in the
 prefix; VSA / BSA / SSA with every block selected reproduce dense attention on both CPU executors
 (`sdpa`, `flex`); the schedule runs dense evaluations / warm-up steps exactly like the unreplaced
 model and the sampler arm switches it call by call; dense evaluations are not drawn for training;
 SSA adds one alignment term per layer also under activation checkpointing; BSA query pruning runs
 forward and backward; `attention.json` rebuilds the trained backend and the inference hook gives the
-training output. The stubbed trainer ran with real VSA (schedule on) and SSA backends through
-validation, checkpoint, export and resume.
+training output; `bsa_nvfp4` config validation and stubbed STE forward / backward pass on CPU also
+under activation checkpointing. The stubbed trainer ran with real VSA (schedule on) and SSA
+backends through validation, checkpoint, export and resume.
 
-Executors on one B300 (`tools/check_executors.py`, 2026-11-28): forward and dQ / dK / dV of
-`flex` (64, 128), `fa4` (256 x 128) and `cudnn` (64, 128) agree with the fp32 SDPA reference to
-2.2-2.4e-3 relative (bf16 level) with a partial last block, also on NaN-filled freed memory; at
+Executors on one B300 (`tools/check_executors.py`, 2026-11-28 / 2026-12-03): forward and dQ / dK /
+dV of `flex` (64, 128), `fa4` (256 x 128) and `cudnn` (64, 128) agree with the fp32 SDPA reference
+to 2.2-2.4e-3 relative (bf16 level) with a partial last block, also on NaN-filled freed memory; at
 T = 35476, H = 56 and ~12.7 % block density forward / forward + backward take flex-64 20.7 / 58.1 ms,
 flex-128 10.7 / 35.8 ms, fa4 3.4 / 13.1 ms, cudnn-64 8.2 / 25.9 ms, cudnn-128 4.7 / 15.0 ms.
+`bsa_nvfp4` (blk128 on B300 with `cudnn.block_sparse_attention_nvfp4_forward` and `cudnn` BF16 STE
+backward; blk64 on RTX PRO 6000 SM120 with `block_sparse_attention` and `flex` BF16 STE backward):
+relative forward error ~0.142 (NVFP4 Q/K + FP8 P/V quantization), STE dQ / dK / dV relative error
+2.34-2.37e-3 (also after NaN-filled freed memory); at T = 35476, H = 56, ~12.8 % density forward /
+forward + backward take 5.05 / 19.96 ms on B300 (blk128) and 12.40 / 164.23 ms on SM120 (blk64).
 
 End to end on one B300 with the real MiniMax-H3 weights and PAI's 8-step adapter (2026-11-28;
 256 x 448, 124 frames, ~4.6k tokens; `tools/e2e_smoke.sh`): `calibrate.py` (2 prompts, 44

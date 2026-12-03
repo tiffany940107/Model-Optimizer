@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPU check of the block-sparse executors (flex, fa4, cudnn) against the dense SDPA reference.
+"""GPU check of the block-sparse executors (flex, fa4, cudnn, bsa_nvfp4) against the dense SDPA reference.
 
 For each executor and block size: forward output and dQ / dK / dV on random BF16 Q/K/V with a partial last block
 (B=1, H=4, 4000 tokens), compared to the fp32 expanded-mask SDPA reference; the same comparison repeated three times
@@ -33,7 +33,12 @@ import torch
 
 from ..sparse_attention import block_sparse_attention
 
-BLOCKS = {"flex": [(64, 64), (128, 128)], "fa4": [(256, 128)], "cudnn": [(64, 64), (128, 128)]}
+BLOCKS = {
+    "flex": [(64, 64), (128, 128)],
+    "fa4": [(256, 128)],
+    "cudnn": [(64, 64), (128, 128)],
+    "bsa_nvfp4": [(64, 64), (128, 128)],
+}
 SCALE = 128**-0.5
 
 
