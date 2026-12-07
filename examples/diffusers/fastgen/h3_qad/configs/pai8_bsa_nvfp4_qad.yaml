@@ -1,0 +1,54 @@
+# Long-run QAD of the MiniMax-H3 PAI FL2VA Acc-8Step model with hardware NVFP4 Q/K + Sage FP8 P/V
+# block-sparse attention (`bsa_nvfp4`) forward and BF16 block-sparse STE backward recomputation.
+# Replace every /path/to entry before launching.
+#
+# Use block_size: 128 on SM100 / SM103 (native blk128) or block_size: 64 on SM120 (native blk64).
+
+model_path: /path/to/MiniMax-H3   # Diffusers repo; the transformer is read from `transformer/`
+pdd_checkpoint: /path/to/MiniMax-H3-Acc-LoRAs/MiniMax-H3-FL2VA-Acc-8Step.safetensors
+data:
+  - {path: /path/to/h3_latents_736x1312_124f, weight: 1.0}   # 5 s clips
+  - {path: /path/to/h3_latents_736x1312_294f, weight: 1.0}   # 12 s clips
+output_dir: /path/to/output/pai8_bsa_nvfp4_vsa
+
+attention:
+  backend: vsa
+  density: 0.125
+  coarse: false
+  executor: bsa_nvfp4
+  block_size: 128
+  dense_evaluations: [0, 7]
+  dense_until_step: 0
+
+kv_frames: [0, -1]
+q_frames: []
+
+video_shift: 12.0
+audio_shift: 3.0
+video_weight: 1.0
+audio_weight: 1.0
+layer_indices: [0, 24, 49]
+layer_weight: 3.0   # multiplies the mean block cosine distance
+
+# Long-run multi-epoch QAD schedule (optimizer steps; scale gradient_accumulation_steps with world size).
+max_steps: 5000
+learning_rate: 1.0e-5
+lr_scheduler: cosine
+warmup_steps: 200
+min_lr_ratio: 0.1
+gradient_accumulation_steps: 1
+weight_decay: 0.0
+adam_eps: 1.0e-8
+grad_clip: 1.0
+divergence_patience: 5
+seed: 20260907
+
+validation_fraction: 0.01
+validation_max: 64
+validate_every: 250
+log_every: 10
+routing_stats_every: 50
+checkpoint_every_steps: 500
+checkpoint_every_minutes: 90
+time_limit_minutes: null   # set below your cluster job limit for graceful auto-checkpoint stop
+activation_checkpointing: true

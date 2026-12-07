@@ -5,6 +5,7 @@ This directory contains training and inference examples for diffusion distillati
 
 - [DMD2 for Qwen-Image](dmd2/README.md)
 - [PDD for Qwen-Image](pdd/README.md)
+- [QAD of MiniMax-H3 PDD 8-step with sparse low-precision attention](h3_qad/README.md)
 
 The `fastgen_data/` and `preprocess/` packages are shared utilities. Algorithm-specific entrypoints,
 configs, checkpoint helpers, and documentation live in their corresponding subdirectory.
